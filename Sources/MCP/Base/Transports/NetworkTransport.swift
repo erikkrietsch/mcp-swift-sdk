@@ -242,8 +242,12 @@ import Logging
         private let messageStream: AsyncThrowingStream<Data, Swift.Error>
         private let messageContinuation: AsyncThrowingStream<Data, Swift.Error>.Continuation
 
-        // Track connection state for continuations
+        // Track connection state for continuations.
+        // The boolean flag prevents multiple resumes within a single connect() generation.
+        // The generation counter invalidates stale callbacks from previous connect() calls,
+        // preventing the flag reset in a new connect() from allowing old callbacks through.
         private var connectionContinuationResumed = false
+        private var connectionGeneration: UInt64 = 0
 
         // Connection is marked nonisolated(unsafe) to allow access from closures
         private nonisolated(unsafe) var connection: NetworkConnectionProtocol
@@ -317,6 +321,13 @@ import Logging
             isStopping = false
             reconnectAttempt = 0
 
+            // Increment generation to invalidate any stale state-handler callbacks from
+            // a previous connect() call. Without this, a new connect() resets the boolean
+            // flag, allowing old @MainActor Tasks (still queued from the previous connect's
+            // stateUpdateHandler) to bypass the flag and double-resume a continuation.
+            connectionGeneration &+= 1
+            let currentGeneration = connectionGeneration
+
             // Reset continuation state
             connectionContinuationResumed = false
 
@@ -332,6 +343,12 @@ import Logging
                     guard let self = self else { return }
 
                     Task { @MainActor in
+                        // Ignore stale callbacks from a previous connect() invocation.
+                        // This is the key fix: without this check, a callback from generation N
+                        // could run after connect() generation N+1 has reset the boolean flag,
+                        // bypassing the guard and double-resuming the old continuation.
+                        guard await self.isCurrentGeneration(currentGeneration) else { return }
+
                         switch state {
                         case .ready:
                             await self.handleConnectionReady(continuation: continuation)
@@ -354,6 +371,11 @@ import Logging
 
                 connection.start(queue: .main)
             }
+        }
+
+        /// Checks whether the given generation matches the current connection generation.
+        private func isCurrentGeneration(_ generation: UInt64) -> Bool {
+            return generation == connectionGeneration
         }
 
         /// Handles when the connection reaches the ready state
@@ -505,17 +527,28 @@ import Logging
                 // Calculate backoff delay
                 let delay = reconnectionConfig.backoffDelay(for: reconnectAttempt)
 
+                // Capture the current generation so the Task can detect if it's been
+                // superseded by a new connect() call during the backoff sleep.
+                let generation = connectionGeneration
+
                 // Schedule reconnection attempt after delay
                 Task {
                     try? await Task.sleep(for: .seconds(delay))
+
+                    // If a new connect() was called while we were sleeping, our generation
+                    // is stale. The new connect() will handle its own continuation.
+                    // Resuming the old continuation here would be a double-resume crash.
+                    guard self.connectionGeneration == generation else { return }
+
+                    // Clear the state handler before cancelling to prevent the cancel
+                    // from re-triggering stateUpdateHandler callbacks that could race
+                    // with the continuation resume below.
+                    self.connection.stateUpdateHandler = nil
+
                     if !isStopping {
-                        // Cancel the current connection before attempting to reconnect.
                         self.connection.cancel()
-                        // Resume original continuation with error; outer logic or a new call to connect() will handle retry.
-                        continuation.resume(throwing: error)
-                    } else {
-                        continuation.resume(throwing: error)  // Stopping, so fail.
                     }
+                    continuation.resume(throwing: error)
                 }
             } else {
                 // Not configured to reconnect, exceeded max attempts, or stopping
@@ -538,6 +571,9 @@ import Logging
             // Cancel heartbeat task if it exists
             heartbeatTask?.cancel()
             heartbeatTask = nil
+
+            // Invalidate any pending reconnection Tasks from handleReconnection
+            connectionGeneration &+= 1
 
             connection.cancel()
             messageContinuation.finish()
